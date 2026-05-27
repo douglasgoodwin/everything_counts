@@ -1,0 +1,23 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+.ipynb_checkpoints/
+
+# Model checkpoints (large, downloaded separately)
+models/
+
+# Data and outputs — large, regenerable, or source media
+data/video/*
+data/tracks/*
+data/behaviors/*
+renders/*
+
+# Keep folder structure
+!data/video/.gitkeep
+!data/tracks/.gitkeep
+!data/behaviors/.gitkeep
+!renders/.gitkeep
+
+# Scene calibration is small and worth committing
+!data/scene/

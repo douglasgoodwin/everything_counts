@@ -1,0 +1,26 @@
+# Core
+numpy
+opencv-python
+scipy
+polars
+shapely
+
+# Plotting / rendering
+matplotlib
+
+# Tests
+pytest
+
+# SAM 3 via Ultralytics wrapper. >=8.3.237 required for SAM 3 support.
+# This pulls torch, torchvision, polars. Mac uses MPS via torch.
+ultralytics>=8.3.237
+# timm is a runtime dep of SAM 3 that Ultralytics will auto-install otherwise.
+timm
+
+# `hf` CLI for authenticating + downloading gated checkpoints from Hugging Face.
+huggingface_hub
+
+# SAM 3 weights (sam3.pt) are NOT auto-downloaded. To get them:
+#   1. accept license at https://huggingface.co/facebook/sam3
+#   2. hf auth login   (paste an access token from https://huggingface.co/settings/tokens)
+#   3. hf download facebook/sam3 sam3.pt --local-dir models/
