@@ -36,3 +36,8 @@ def stage3():
 @pytest.fixture(scope="session")
 def stage4():
     return _load_script("04_extract_features.py", "stage4")
+
+
+@pytest.fixture(scope="session")
+def stage5():
+    return _load_script("05_label_behaviors.py", "stage5")
