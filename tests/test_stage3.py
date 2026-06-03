@@ -133,3 +133,68 @@ def test_project_ground_round_trip_via_stage1(stage1, stage3):
 
     np.testing.assert_allclose(xg, world[:, 0], atol=1e-6)
     np.testing.assert_allclose(yg, world[:, 1], atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# points_in_polygon
+# ---------------------------------------------------------------------------
+
+def test_points_in_polygon_square(stage3):
+    sq = np.array([[0, 0], [10, 0], [10, 10], [0, 10]], dtype=float)
+    xs = np.array([5.0, -1.0, 5.0, 9.9])
+    ys = np.array([5.0, 5.0, 20.0, 9.9])
+    inside = stage3.points_in_polygon(xs, ys, sq)
+    assert list(inside) == [True, False, False, True]
+
+
+# ---------------------------------------------------------------------------
+# is_static_in_region  (stall false-positive filter)
+# ---------------------------------------------------------------------------
+
+import polars as pl
+
+_STALL = [np.array([[0, 0], [100, 0], [100, 100], [0, 100]], dtype=float)]
+
+
+def _track(xs1, xs2, ys2, cls="car"):
+    n = len(xs1)
+    return pl.DataFrame({
+        "x1": xs1, "x2": xs2, "y2": ys2,
+        "class": [cls] * n, "id": [1] * n, "frame": list(range(n)),
+    })
+
+
+def test_static_inside_stall_is_dropped(stage3):
+    """Anchor parked at ~(50,50) with tiny jitter, inside the stall -> True."""
+    t = _track([40, 41, 40], [60, 61, 60], [50, 51, 50])
+    assert stage3.is_static_in_region(t, _STALL, move_thresh_px=20, inside_frac=0.6)
+
+
+def test_moving_track_is_kept(stage3):
+    """Anchor sweeps across the frame -> large span -> not static -> False."""
+    t = _track([0, 100, 290], [40, 140, 330], [50, 55, 60])
+    assert not stage3.is_static_in_region(t, _STALL, move_thresh_px=20, inside_frac=0.6)
+
+
+def test_static_outside_stall_is_kept(stage3):
+    """A real parked car outside the stall polygon is spared."""
+    t = _track([400, 401, 400], [440, 441, 440], [300, 301, 300])
+    assert not stage3.is_static_in_region(t, _STALL, move_thresh_px=20, inside_frac=0.6)
+
+
+def test_no_polygons_keeps_everything(stage3):
+    t = _track([40, 41, 40], [60, 61, 60], [50, 51, 50])
+    assert not stage3.is_static_in_region(t, [], move_thresh_px=20, inside_frac=0.6)
+
+
+def test_load_region_polygons_filters_by_label(stage3, tmp_path, monkeypatch):
+    import json
+    scene = tmp_path / "data" / "scene" / "demo"
+    scene.mkdir(parents=True)
+    (scene / "polygons.json").write_text(json.dumps({"polygons": [
+        {"label": "market_stall", "vertices": [[0, 0], [10, 0], [10, 10]]},
+        {"label": "aisle", "vertices": [[0, 0], [5, 0], [5, 5]]},
+    ]}))
+    monkeypatch.chdir(tmp_path)
+    polys = stage3.load_region_polygons("demo", ["market_stall"])
+    assert len(polys) == 1 and polys[0].shape == (3, 2)

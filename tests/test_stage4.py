@@ -149,3 +149,29 @@ def test_compute_features_rejects_null_ground(stage4):
     with pytest.raises(ValueError, match="x_ground"):
         stage4.compute_features(
             traj, dwell_windows_s=[2.0], stationary_speed_mps=0.3, neighbor_radius_m=2.0)
+
+
+# ---------------------------------------------------------------------------
+# zone assignment (polygon context)
+# ---------------------------------------------------------------------------
+
+def test_point_in_poly_basic(stage4):
+    sq = np.array([[0, 0], [10, 0], [10, 10], [0, 10]], dtype=float)
+    assert stage4.point_in_poly(5, 5, sq)
+    assert not stage4.point_in_poly(-1, 5, sq)
+
+
+def test_assign_zone_circulation_beats_structure(stage4):
+    """A point inside both aisle and market_stall is labeled aisle (walks > structure)."""
+    big = np.array([[0, 0], [10, 0], [10, 10], [0, 10]], dtype=float)
+    lane = np.array([[4, 0], [6, 0], [6, 10], [4, 10]], dtype=float)
+    polys = [{"label": "market_stall", "verts": big}, {"label": "aisle", "verts": lane}]
+    assert stage4.assign_zone(5, 5, polys) == "aisle"      # in both -> aisle wins
+    assert stage4.assign_zone(1, 5, polys) == "market_stall"  # stall only
+    assert stage4.assign_zone(50, 50, polys) is None       # outside all
+
+
+def test_dist_point_to_polygon(stage4):
+    sq = np.array([[0, 0], [10, 0], [10, 10], [0, 10]], dtype=float)
+    # point 5 units left of the left edge
+    assert abs(stage4.dist_point_to_polygon(-5, 5, sq) - 5.0) < 1e-6

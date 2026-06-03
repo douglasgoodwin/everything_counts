@@ -154,3 +154,75 @@ def test_polygons_json_round_trip(stage1, tmp_path):
     for poly in loaded["polygons"]:
         assert poly["label"] in stage1.POLYGON_LABELS
         assert len(poly["vertices"]) >= 3
+
+
+# ---------------------------------------------------------------------------
+# parse_latlon (Google Earth DMS + decimal)
+# ---------------------------------------------------------------------------
+
+def _close(a, b, tol=1e-6):
+    return abs(a[0] - b[0]) < tol and abs(a[1] - b[1]) < tol
+
+
+def test_parse_latlon_dms_lat_first(stage1):
+    assert _close(stage1.parse_latlon("48°49'47.64\"N 2°22'04.96\"E"),
+                  (48.8299, 2.3680444444444446))
+
+
+def test_parse_latlon_dms_lon_first(stage1):
+    """Order-independent: the hemisphere letters disambiguate lat vs lon."""
+    assert _close(stage1.parse_latlon("2°22'04.96\"E 48°49'47.64\"N"),
+                  (48.8299, 2.3680444444444446))
+
+
+def test_parse_latlon_southern_western_are_negative(stage1):
+    assert _close(stage1.parse_latlon("48°49'47.64\"S 2°22'04.96\"W"),
+                  (-48.8299, -2.3680444444444446))
+
+
+def test_parse_latlon_degrees_minutes_only(stage1):
+    assert _close(stage1.parse_latlon("48°49.794'N 2°22.0827'E"),
+                  (48.8299, 2.368045))
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("48.8299 2.3680", (48.8299, 2.3680)),
+    ("48.8299, -2.3680", (48.8299, -2.3680)),
+])
+def test_parse_latlon_decimal_fallback(stage1, raw, expected):
+    assert stage1.parse_latlon(raw) == expected
+
+
+@pytest.mark.parametrize("raw", ["", "garbage", "48°N"])
+def test_parse_latlon_rejects(stage1, raw):
+    assert stage1.parse_latlon(raw) is None
+
+
+# ---------------------------------------------------------------------------
+# latlon_to_local_m
+# ---------------------------------------------------------------------------
+
+def test_latlon_to_local_m_origin_is_zero(stage1):
+    origin = (48.8299, 2.3680)
+    out = stage1.latlon_to_local_m([origin], origin)
+    assert _close(out[0], (0.0, 0.0))
+
+
+def test_latlon_to_local_m_axes(stage1):
+    """+lon -> +east (x), +lat -> +north (y); ~111 km per degree of latitude."""
+    origin = (48.8299, 2.3680)
+    east, north = stage1.latlon_to_local_m(
+        [(origin[0], origin[1] + 0.001), (origin[0] + 0.001, origin[1])], origin)
+    assert east[0] > 0 and abs(east[1]) < 1e-6      # east of origin, no northing
+    assert north[1] > 0 and abs(north[0]) < 1e-6    # north of origin, no easting
+    # 0.001 degree of latitude is ~111 m
+    assert 100.0 < north[1] < 120.0
+
+
+def test_latlon_to_local_m_recovers_metric_scale(stage1):
+    """A known small offset projects to the expected metric distance."""
+    import math
+    origin = (48.8299, 2.3680)
+    # 0.0009° lat ~ 100 m north
+    (_, north_m), = stage1.latlon_to_local_m([(origin[0] + 0.0009, origin[1])], origin)
+    assert math.isclose(north_m, 6378137.0 * math.radians(0.0009), rel_tol=1e-9)

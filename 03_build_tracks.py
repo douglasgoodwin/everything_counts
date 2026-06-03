@@ -92,6 +92,55 @@ def load_homography(stem: str) -> np.ndarray | None:
     return np.array(json.loads(path.read_text())["homography"], dtype=np.float64)
 
 
+def load_region_polygons(stem: str, labels: list[str]) -> list[np.ndarray]:
+    """Return scene polygons whose label is in `labels`, as (N,2) vertex arrays."""
+    path = Path("data/scene") / stem / "polygons.json"
+    if not path.exists():
+        return []
+    data = json.loads(path.read_text())
+    return [np.asarray(p["vertices"], dtype=np.float64)
+            for p in data.get("polygons", []) if p["label"] in labels]
+
+
+def points_in_polygon(xs: np.ndarray, ys: np.ndarray, poly: np.ndarray) -> np.ndarray:
+    """Vectorized ray-casting point-in-polygon test. Returns a bool mask over points."""
+    n = len(poly)
+    inside = np.zeros(len(xs), dtype=bool)
+    j = n - 1
+    for i in range(n):
+        xi, yi = poly[i]
+        xj, yj = poly[j]
+        crosses = ((yi > ys) != (yj > ys)) & (
+            xs < (xj - xi) * (ys - yi) / (yj - yi + 1e-12) + xi)
+        inside ^= crosses
+        j = i
+    return inside
+
+
+def is_static_in_region(track: pl.DataFrame, polys: list[np.ndarray], *,
+                        move_thresh_px: float, inside_frac: float) -> bool:
+    """True if the track barely moves and mostly sits inside one of `polys`.
+
+    Used to drop static false-positive vehicle detections that land on market
+    stalls: the anchor's spatial span is tiny and most anchors fall inside a
+    stall polygon. A real moving vehicle has a large span; a real parked car
+    sits outside the stall polygons (e.g. in the roadway), so neither is hit.
+    """
+    if not polys:
+        return False
+    xs = (track["x1"].to_numpy() + track["x2"].to_numpy()) / 2.0
+    ys = track["y2"].to_numpy()
+    if len(xs) < 2:
+        return False
+    span = max(xs.max() - xs.min(), ys.max() - ys.min())
+    if span >= move_thresh_px:
+        return False
+    inside_any = np.zeros(len(xs), dtype=bool)
+    for poly in polys:
+        inside_any |= points_in_polygon(xs, ys, poly)
+    return inside_any.mean() >= inside_frac
+
+
 def project_ground(H: np.ndarray, xs: np.ndarray, ys: np.ndarray):
     """Apply 3x3 homography to (xs, ys); returns ground-plane (xg, yg)."""
     pts = np.stack([xs, ys, np.ones_like(xs)], axis=0)
@@ -166,10 +215,24 @@ def main(args: argparse.Namespace) -> int:
     else:
         print("  no homography found; x_ground/y_ground will be null")
 
+    stall_polys = ([] if args.no_stall_filter
+                   else load_region_polygons(stem, args.stall_labels))
+    stall_classes = set(args.stall_classes)
+    if stall_polys:
+        print(f"  stall filter: dropping static {sorted(stall_classes)} inside "
+              f"{args.stall_labels} ({len(stall_polys)} polygon(s))")
+
     out_records: list[dict] = []
+    n_dropped = 0
     for track_id in track_ids:
         track = raw.filter(pl.col("id") == track_id)
         if len(track) < args.min_track_length:
+            continue
+        if (track["class"][0] in stall_classes
+                and is_static_in_region(track, stall_polys,
+                                        move_thresh_px=args.stall_move_thresh,
+                                        inside_frac=args.stall_inside_frac)):
+            n_dropped += 1
             continue
         out_records.extend(build_track(
             track, H,
@@ -177,6 +240,9 @@ def main(args: argparse.Namespace) -> int:
             smooth_window=args.smooth_window,
             smooth_order=args.smooth_order,
         ))
+
+    if stall_polys and n_dropped:
+        print(f"  dropped {n_dropped} static in-stall vehicle track(s)")
 
     if not out_records:
         print("no tracks survived filtering", file=sys.stderr)
@@ -221,6 +287,16 @@ def parse_args() -> argparse.Namespace:
                    help="Savitzky-Golay window size; odd integer (default: 5)")
     p.add_argument("--smooth-order", type=int, default=2,
                    help="Savitzky-Golay polynomial order (default: 2)")
+    p.add_argument("--no-stall-filter", action="store_true",
+                   help="disable dropping static vehicle tracks inside market_stall polygons")
+    p.add_argument("--stall-labels", nargs="+", default=["market_stall"],
+                   help="polygon labels treated as stalls (default: market_stall)")
+    p.add_argument("--stall-classes", nargs="+", default=["car", "truck"],
+                   help="detection classes the stall filter targets (default: car truck)")
+    p.add_argument("--stall-move-thresh", type=float, default=20.0,
+                   help="max anchor span (px) to count a track as static (default: 20)")
+    p.add_argument("--stall-inside-frac", type=float, default=0.6,
+                   help="min fraction of anchors inside a stall polygon to drop (default: 0.6)")
     return p.parse_args()
 
 

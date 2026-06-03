@@ -17,7 +17,7 @@ rendering — is plain Python so the interpretive layer stays legible.
 | 1 | `01_calibrate_scene.py` | implemented | Ground-plane homography and static scene polygons |
 | 2 | `02_run_vis.py` | implemented | Per-frame masks, bboxes, classes, and track IDs via SAM 3 |
 | 3 | `03_build_tracks.py` | implemented | Canonical trajectory table with smoothed anchors projected to ground plane |
-| 4 | `04_extract_features.py` | implemented | Per-frame kinematics, dwell, social features |
+| 4 | `04_extract_features.py` | implemented | Per-frame kinematics, dwell, social, and polygon-context features |
 | 5 | `05_label_behaviors.py` | implemented | Rule-based behavior segments (linger / pure_flow / conversation) |
 | 6 | `06_render_overlays.py` | implemented | Overlay video — face dots (state-colored) or Whyte-style symbolic marks |
 | 7 | `07_make_atlas.py` | implemented | Plan-view behavior atlas + trajectory density + cross-clip summary |
@@ -55,6 +55,55 @@ The pipeline runs per video, keyed by a `<video_stem>` that ties all the
 artifacts for one clip together. Every script accepts `--video` or
 `--video-stem` to scope its work to one clip.
 
+### Adding a new scene (end to end)
+
+Drop the clip at `data/video/<stem>.mp4`; every artifact is keyed by `<stem>`.
+Then walk the stages. Two scene-specific choices: the **prompts** (stage 2) and
+the **polygon labelset** (stage 1) — pick the vocabulary that fits the space
+(`playground`, `street`, `market`, or add one to `LABEL_SETS`).
+
+```bash
+STEM=mynewscene
+VIDEO=data/video/$STEM.mp4
+
+# 1. reference frame (pick a frame with clear ground + typical activity)
+python 01_calibrate_scene.py frame --video $VIDEO --frame 0
+
+# 1a. homography — Google Earth lat/lon gives true scale (recommended).
+#     Click 6-8 ground points spread across the frame; paste each point's
+#     Google Earth coordinate when prompted. Watch the reprojection error.
+python 01_calibrate_scene.py homography --video $VIDEO --coords latlon
+
+# 1b. polygons — choose the labelset for this scene type
+python 01_calibrate_scene.py polygons --video $VIDEO --labelset market
+
+# 2. SMOKE TEST before a long run: confirm SAM 3 finds your subjects + timing
+python 02_run_vis.py infer --video $VIDEO --start-sec 0 --end-sec 30 --fps 3 \
+    --prompts person car truck
+#    inspect data/tracks/$STEM/raw_instances.parquet, then do the full run:
+python 02_run_vis.py infer --video $VIDEO --fps 3 --prompts person car truck
+
+# 3-4. trajectories (+ stall filter if market) and features
+python 03_build_tracks.py --video-stem $STEM
+python 04_extract_features.py --video-stem $STEM
+
+# 5-6. behaviors + a QA render
+python 05_label_behaviors.py --video-stem $STEM
+python 06_render_overlays.py --video-stem $STEM --style faces --trails
+```
+
+Tips learned the hard way:
+
+- **Always smoke-test stage 2** on a short slice first — the full clip can take
+  hours (≈0.3 fps with three prompts on an M4 Pro), and you want to catch bad
+  prompts or missed subjects before committing.
+- **Pick ground-plane points** for the homography (curb corners, paint, drain
+  covers) — never rooftops or anything elevated — and spread them out; clustered
+  or near-coincident points blow up the far-field error.
+- **Polygons are stored in image pixels at native resolution.** For anamorphic
+  clips, calibrate and draw at the stored size; aspect is corrected only at the
+  stage-6 render. Re-running a stage just needs its inputs on disk.
+
 ### Stage 1 — scene calibration
 
 For each source video, extract a still reference frame, define a ground-plane
@@ -64,21 +113,43 @@ homography by clicking points, and optionally draw labeled scene polygons.
 # 1. extract a reference frame
 python 01_calibrate_scene.py frame --video data/video/kidsyard.mp4 --frame 600
 
-# 2. interactive homography calibration
+# 2. interactive homography calibration (arbitrary meters)
 python 01_calibrate_scene.py homography --video data/video/kidsyard.mp4
 
-# 3. (optional) interactive polygon annotation
-python 01_calibrate_scene.py polygons --video data/video/kidsyard.mp4
+# 2b. homography from Google Earth lat/lon instead of guessed meters
+python 01_calibrate_scene.py homography --video data/video/lookingeast.mp4 --coords latlon
+
+# 3. (optional) interactive polygon annotation, per-scene label set
+python 01_calibrate_scene.py polygons --video data/video/lookingeast.mp4 --labelset market
 ```
 
-Homography window keys: click ground points, press `w` to type the world `(x, y)`
-in meters in the terminal, `u` to undo, `s` to save, `q` to quit. 4 points is
+Homography window keys: click ground points, press `w` to type the world
+coordinate in the terminal, `u` to undo, `s` to save, `q` to quit. 4 points is
 the math minimum; 6–8 spread across the frame is much more stable.
 
-Polygon labels are currently a playground-oriented constant in
-`01_calibrate_scene.py` (`play_surface`, `play_feature`, `path`, `perimeter`,
-`sitting_edge`, `entry`, `tree_occlusion`). Edit `POLYGON_LABELS` per scene
-type — a street market would use a different set entirely.
+World coordinates can be entered two ways (`--coords`):
+
+- `meters` (default) — arbitrary `(x, y)` in metres with any consistent origin.
+- `latlon` — paste each point's Google Earth coordinate, either DMS
+  (`48°49'47.64"N 2°22'04.96"E`, lat- or lon-first) or decimal. Points are
+  projected to a local east-north metric plane (first point = origin), so the
+  homography is true-scale and georeferenced. The saved `homography.json` keeps
+  the raw lat/lon, origin, and reprojection error.
+
+Correspondences can also be supplied non-interactively with
+`--points file.json` (each point has a `pixel` and a `latlon`/`world`), handy
+when the pixels and coordinates are already known.
+
+Polygon vocabularies are per-scene, selected with `--labelset` (defined in
+`LABEL_SETS` in `01_calibrate_scene.py`):
+
+- `playground` (default) — `play_surface`, `play_feature`, `path`, `perimeter`, `sitting_edge`, `entry`, `tree_occlusion`
+- `street` — `sidewalk`, `roadway`, `crosswalk`, `parking_lane`, `curb_edge`, `building_edge`, `entry`, `tree_occlusion`
+- `market` — `market_stall`, `aisle`, `building_edge`, `roadway`, `sidewalk`, `entry`, `perimeter`, `tree_occlusion`
+
+`polygons.json` records the `labelset` used. Polygons are stored in image
+pixels; downstream stages test membership in image space and project to ground
+only where metric distances are needed.
 
 ### Stage 2 — SAM 3 inference
 
@@ -131,6 +202,14 @@ Useful flags:
 - `--max-gap-frames 8` — fill within-track gaps up to this length
 - `--smooth-window 5 --smooth-order 2` — Savitzky-Golay smoothing
 
+**Static in-stall vehicle filter.** Promptable segmentation reads snow-covered
+market stalls as parked `car`/`truck`. When `polygons.json` has `market_stall`
+regions, stage 3 drops vehicle tracks that barely move *and* sit inside a stall
+polygon — removing those false positives while sparing real parked cars (which
+fall outside the stalls) and moving traffic (large displacement). Controls:
+`--no-stall-filter`, `--stall-labels market_stall`, `--stall-classes car truck`,
+`--stall-move-thresh 20` (px span), `--stall-inside-frac 0.6`.
+
 If `data/scene/<stem>/homography.json` doesn't exist, the script runs with
 `x_ground`/`y_ground` as nulls — stages 4–7 then refuse to run, so produce
 the homography first for any clip you want to analyze.
@@ -146,6 +225,10 @@ Per-frame, per-track features used downstream by stages 5+:
 - **Kinematics** — `speed_mps`, `heading_rad`, `heading_change_rad`
 - **Persistence** — `dwell_radius_2s`, `dwell_radius_5s`, `is_stationary`
 - **Social** — `nearest_neighbor_id`, `nearest_neighbor_dist`, `n_neighbors_within_radius`
+- **Context** (when `polygons.json` exists) — `zone` (which polygon the sample
+  is in; circulation zones like `aisle`/`sidewalk` outrank structure zones like
+  `market_stall` on overlap) and `dist_to_stall_m` (metres to the nearest stall
+  edge, 0 inside). Both are null for scenes without polygons.
 
 Tunable: `--stationary-speed`, `--dwell-windows`, `--neighbor-radius`.
 
@@ -161,9 +244,11 @@ Polygon-independent rules:
 - **pure_flow** — `speed_mps >= min` for ≥ N seconds, cumulative heading change bounded
 - **conversation** — two tracks both with low dwell + pairwise distance ≤ R for ≥ N seconds
 
-Polygon-dependent rules (`sit_candidate`, `play_feature_attractor`,
-`triangulation`) are intentionally not implemented; they'll slot in once
-`polygons.json` exists for a scene.
+Polygon-dependent rules are not implemented yet. Stage 4 now emits the context
+features they need (`zone`, `dist_to_stall_m`), so the market rules (stall
+browsing, aisle flow, lingering at a stall) and the playground rules
+(`sit_candidate`, `play_feature_attractor`, `triangulation`) are the next
+extension for clips that have a `polygons.json`.
 
 Tunable thresholds:
 
@@ -195,6 +280,11 @@ python 06_render_overlays.py --video-stem kidsyard --style both --trails
 Each writes `renders/<stem>_<style>.mp4` and a PNG snapshot of the most-active
 frame. H.264 encoding via ffmpeg subprocess pipe — OpenCV's `mp4v` fourcc
 produces files QuickTime on macOS plays as solid green.
+
+Anamorphic sources (e.g. the 720×480 SAR 32:27 market clip) are processed at
+their stored pixel size, but the render is tagged with the source display
+aspect ratio (probed via ffprobe) so it plays undistorted — 16:9 rather than a
+squished 3:2.
 
 ### Stage 7 — atlas
 
@@ -249,13 +339,19 @@ tests/           pytest suite
 .venv/bin/python -m pytest tests/
 ```
 
-60 tests covering stages 1, 3, 4, and 5. Stages 2, 6, and 7 are exercised
+81 tests covering stages 1, 3, 4, and 5. Stages 2, 6, and 7 are exercised
 manually since they need either a model checkpoint or produce video/image
 output.
 
 ## Status
 
 Stages 1–7 implemented end-to-end, verified on `data/video/kidsyard.mp4`
-(750 MB clip, not committed). Polygon-dependent behavior rules (sit candidate,
-attractor near a play feature, triangulation) are the natural next extension
-once polygons are drawn for a clip.
+(750 MB playground clip, not committed).
+
+A second clip, `data/video/lookingeast.mp4` (a snowy Paris open-air market;
+720×480 anamorphic), is processed through stage 4 plus a `faces` render:
+homography calibrated from Google Earth lat/lon, a hand-drawn `market` polygon
+set, full-clip SAM 3 inference at 3 fps, trajectories with the static in-stall
+vehicle filter, and zone/stall-distance features. Its peripheral parked cars are
+kept by choice; no `tree_occlusion` polygon was drawn. Writing the
+polygon-dependent (market) behavior rules in stage 5 is the natural next step.

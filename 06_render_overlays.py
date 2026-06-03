@@ -86,7 +86,34 @@ def reslice(source: Path, dst: Path, start_sec, end_sec, target_fps) -> None:
     subprocess.run(cmd, check=True, capture_output=True, text=True)
 
 
-def open_h264_writer(out: Path, width: int, height: int, fps: float):
+def probe_display_aspect(video: Path) -> str | None:
+    """Display aspect ratio (e.g. '16:9') if the source has non-square pixels.
+
+    Anamorphic sources (like the 720x480 SAR 32:27 market clip) are processed at
+    their stored pixel size but should be *displayed* at their DAR. Returns the
+    DAR string to tag the render with, or None for square-pixel sources.
+    """
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=sample_aspect_ratio,display_aspect_ratio",
+             "-of", "default=noprint_wrappers=1", str(video)],
+            check=True, capture_output=True, text=True).stdout
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        return None
+    sar = dar = None
+    for line in out.splitlines():
+        if line.startswith("sample_aspect_ratio="):
+            sar = line.split("=", 1)[1].strip()
+        elif line.startswith("display_aspect_ratio="):
+            dar = line.split("=", 1)[1].strip()
+    if sar in (None, "", "1:1", "0:1") or not dar or dar == "0:1":
+        return None  # square pixels: nothing to correct
+    return dar
+
+
+def open_h264_writer(out: Path, width: int, height: int, fps: float,
+                     display_aspect: str | None = None):
     cmd = [
         "ffmpeg", "-y", "-loglevel", "error",
         "-f", "rawvideo", "-vcodec", "rawvideo",
@@ -94,9 +121,10 @@ def open_h264_writer(out: Path, width: int, height: int, fps: float):
         "-r", f"{fps}",
         "-i", "-",
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast",
-        "-movflags", "+faststart",
-        str(out),
     ]
+    if display_aspect:
+        cmd += ["-aspect", display_aspect]
+    cmd += ["-movflags", "+faststart", str(out)]
     return subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
@@ -325,7 +353,10 @@ def main() -> int:
     else:
         best_frame = None
 
-    writer = open_h264_writer(out, width, height, fps)
+    display_aspect = probe_display_aspect(source_video)
+    if display_aspect:
+        print(f"  anamorphic source: tagging render display aspect {display_aspect}")
+    writer = open_h264_writer(out, width, height, fps, display_aspect)
     preview_png = out.with_suffix(".png")
     preview_written = False
 
